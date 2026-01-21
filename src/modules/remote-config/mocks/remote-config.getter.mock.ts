@@ -33,6 +33,18 @@ export class RemoteConfigGetterServiceMock {
     async getMinSmartSwapDeltaPercentage(): Promise<number> {
         return 0.5;
     }
+
+    async getXoxnoAggregatorFlagValue(): Promise<boolean> {
+        return false;
+    }
+
+    async getMinXoxnoAggregatorDeltaPercentage(): Promise<number> {
+        return 0;
+    }
+
+    async getXoxnoAggregatorReferralId(): Promise<number> {
+        return 0;
+    }
 }
 
 export const RemoteConfigGetterServiceProvider = {

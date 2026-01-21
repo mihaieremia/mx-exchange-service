@@ -3,6 +3,10 @@ import { nestedFieldComplexity } from 'src/helpers/complexity/field.estimators';
 import { TransactionModel } from 'src/models/transaction.model';
 import { PairModel } from 'src/modules/pair/models/pair.model';
 import { ParallelRouteSwap } from './smart.router.types';
+import {
+    XoxnoAggregatorModel,
+    XoxnoQuoteResponse,
+} from './xoxno.aggregator.model';
 
 @ObjectType()
 export class SwapRouteModel {
@@ -138,6 +142,22 @@ export class AutoRouteModel extends SwapRouteModel {
         nullable: true,
     })
     smartSwap?: SmartSwapModel;
+
+    /**
+     * XOXNO Aggregator quote - provides cross-DEX routing.
+     * When present and has better output than smartSwap/single route,
+     * this should be used for the transaction.
+     */
+    @Field(() => XoxnoAggregatorModel, {
+        nullable: true,
+    })
+    xoxnoAggregator?: XoxnoAggregatorModel;
+
+    /**
+     * Internal: Raw XOXNO quote response for transaction generation.
+     * Not exposed via GraphQL.
+     */
+    xoxnoQuoteResponse?: XoxnoQuoteResponse;
 
     constructor(init?: Partial<AutoRouteModel>) {
         super(init);

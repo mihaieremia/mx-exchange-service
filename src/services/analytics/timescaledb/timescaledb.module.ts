@@ -33,22 +33,27 @@ import { DynamicModuleUtils } from 'src/utils/dynamic.module.utils';
         DynamicModuleUtils.getCacheModule(),
         TypeOrmModule.forRootAsync({
             imports: [CommonAppModule],
-            useFactory: (apiConfig: ApiConfigService) => ({
-                type: 'postgres',
-                host: apiConfig.getTimescaleDbHost(),
-                port: apiConfig.getTimescaleDbPort(),
-                database: apiConfig.getTimescaleDbDatabase(),
-                username: apiConfig.getTimescaleDbUsername(),
-                password: apiConfig.getTimescaleDbPassword(),
-                applicationName: 'xExchangeService',
-                ssl: true,
-                extra: {
-                    ssl: {
-                        rejectUnauthorized: false,
-                    },
-                },
-                entities: ['dist/**/*.entities.{ts,js}'],
-            }),
+            useFactory: (apiConfig: ApiConfigService) => {
+                const useSsl = apiConfig.getTimescaleDbSsl();
+                return {
+                    type: 'postgres',
+                    host: apiConfig.getTimescaleDbHost(),
+                    port: apiConfig.getTimescaleDbPort(),
+                    database: apiConfig.getTimescaleDbDatabase(),
+                    username: apiConfig.getTimescaleDbUsername(),
+                    password: apiConfig.getTimescaleDbPassword(),
+                    applicationName: 'xExchangeService',
+                    ssl: useSsl,
+                    extra: useSsl
+                        ? {
+                              ssl: {
+                                  rejectUnauthorized: false,
+                              },
+                          }
+                        : {},
+                    entities: ['dist/**/*.entities.{ts,js}'],
+                };
+            },
             inject: [ApiConfigService],
         }),
         TypeOrmModule.forFeature([

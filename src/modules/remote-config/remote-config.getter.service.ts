@@ -148,4 +148,66 @@ export class RemoteConfigGetterService extends GenericGetterService {
             Constants.oneHour(),
         );
     }
+
+    async getXoxnoAggregatorFlagValue(): Promise<boolean> {
+        // Allow env var override for local development
+        const envOverride = process.env.XOXNO_AGGREGATOR_ENABLED;
+        if (envOverride !== undefined) {
+            return envOverride === 'true';
+        }
+
+        this.baseKey = 'flag';
+        const name = 'XOXNO_AGGREGATOR';
+        const cacheKey = this.getCacheKey(name);
+        return await this.getData(
+            cacheKey,
+            () =>
+                this.flagRepositoryService
+                    .findOne({
+                        name,
+                    })
+                    .then((res) => {
+                        return res ? res.value : false;
+                    }),
+            Constants.oneHour(),
+        );
+    }
+
+    async getMinXoxnoAggregatorDeltaPercentage(): Promise<number> {
+        this.baseKey = 'settings';
+        const cacheKey = this.getCacheKey(
+            'MIN_XOXNO_AGGREGATOR_DELTA_PERCENTAGE',
+        );
+        return await this.getData(
+            cacheKey,
+            () =>
+                this.settingsRepositoryService
+                    .findOne({
+                        name: 'MIN_XOXNO_AGGREGATOR_DELTA_PERCENTAGE',
+                        category: SettingsCategoryEnum.SMART_SWAP,
+                    })
+                    .then((res) => {
+                        return res ? Number(res.value) : 0;
+                    }),
+            Constants.oneHour(),
+        );
+    }
+
+    async getXoxnoAggregatorReferralId(): Promise<number> {
+        this.baseKey = 'settings';
+        const cacheKey = this.getCacheKey('XOXNO_AGGREGATOR_REFERRAL_ID');
+        return await this.getData(
+            cacheKey,
+            () =>
+                this.settingsRepositoryService
+                    .findOne({
+                        name: 'XOXNO_AGGREGATOR_REFERRAL_ID',
+                        category: SettingsCategoryEnum.SMART_SWAP,
+                    })
+                    .then((res) => {
+                        return res ? Number(res.value) : 0;
+                    }),
+            Constants.oneHour(),
+        );
+    }
 }

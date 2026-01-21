@@ -42,6 +42,12 @@ import {
 } from '../models/smart.router.types';
 import { SmartRouterEvaluationService } from 'src/modules/smart-router-evaluation/services/smart.router.evaluation.service';
 import { ComposableTasksAbiService } from 'src/modules/composable-tasks/services/composable.tasks.abi.service';
+import { XoxnoAggregatorService } from './xoxno.aggregator.service';
+import {
+    XoxnoAggregatorModel,
+    XoxnoQuoteResponse,
+    xoxnoTransactionToModel,
+} from '../models/xoxno.aggregator.model';
 
 @Injectable()
 export class AutoRouterService {
@@ -61,6 +67,7 @@ export class AutoRouterService {
         private readonly smartRouterService: SmartRouterService,
         private readonly smartRouterEvaluationService: SmartRouterEvaluationService,
         private readonly composeTasksAbi: ComposableTasksAbiService,
+        private readonly xoxnoAggregatorService: XoxnoAggregatorService,
         @Inject(WINSTON_MODULE_PROVIDER) private readonly logger: Logger,
     ) {}
 
@@ -151,21 +158,29 @@ export class AutoRouterService {
         tokenOutMetadata: BaseEsdtToken,
         swapType: SWAP_TYPE,
     ): Promise<AutoRouteModel> {
-        const [result, tokenInPriceUSD, tokenOutPriceUSD] = await Promise.all([
-            this.isFixedInput(swapType)
-                ? this.pairService.getAmountOut(
-                      pair.address,
-                      tokenInID,
-                      args.amountIn,
-                  )
-                : this.pairService.getAmountIn(
-                      pair.address,
-                      tokenOutID,
-                      args.amountOut,
-                  ),
-            this.pairCompute.tokenPriceUSD(tokenInID),
-            this.pairCompute.tokenPriceUSD(tokenOutID),
-        ]);
+        const [result, tokenInPriceUSD, tokenOutPriceUSD, xoxnoQuote] =
+            await Promise.all([
+                this.isFixedInput(swapType)
+                    ? this.pairService.getAmountOut(
+                          pair.address,
+                          tokenInID,
+                          args.amountIn,
+                      )
+                    : this.pairService.getAmountIn(
+                          pair.address,
+                          tokenOutID,
+                          args.amountOut,
+                      ),
+                this.pairCompute.tokenPriceUSD(tokenInID),
+                this.pairCompute.tokenPriceUSD(tokenOutID),
+                this.getXoxnoAggregatorQuote(
+                    args.tokenInID,
+                    args.tokenOutID,
+                    args.amountIn,
+                    args.amountOut,
+                    args.tolerance,
+                ),
+            ]);
 
         if (result === '0') {
             throw new BadRequestException('Invalid amounts');
@@ -191,6 +206,38 @@ export class AutoRouterService {
             [amountIn, amountOut],
         );
 
+        // Process XOXNO quote if available
+        let xoxnoAggregator: XoxnoAggregatorModel;
+        let xoxnoQuoteResponse: XoxnoQuoteResponse;
+        const singlePairArray = [pair];
+
+        if (xoxnoQuote) {
+            if (this.isFixedInput(swapType)) {
+                const xoxnoResult = await this.processXoxnoQuote(
+                    xoxnoQuote,
+                    amountOut,
+                    undefined,
+                    singlePairArray,
+                );
+                xoxnoAggregator = xoxnoResult.model;
+                xoxnoQuoteResponse = xoxnoResult.shouldUse
+                    ? xoxnoQuote
+                    : undefined;
+            } else {
+                xoxnoAggregator = XoxnoAggregatorModel.fromQuoteResponse(
+                    xoxnoQuote,
+                    singlePairArray,
+                    this.getFeesDenom.bind(this),
+                    this.getPriceImpactPercents.bind(this),
+                );
+                const xoxnoAmountIn = new BigNumber(xoxnoQuote.amountIn);
+                const routerAmountIn = new BigNumber(amountIn);
+                if (xoxnoAmountIn.lt(routerAmountIn)) {
+                    xoxnoQuoteResponse = xoxnoQuote;
+                }
+            }
+        }
+
         return new AutoRouteModel({
             swapType: swapType,
             tokenInID: args.tokenInID,
@@ -211,10 +258,12 @@ export class AutoRouterService {
             amountOut: amountOut,
             intermediaryAmounts: [amountIn, amountOut],
             tokenRoute: [tokenInID, tokenOutID],
-            pairs: [pair],
+            pairs: singlePairArray,
             tolerance: args.tolerance,
             maxPriceDeviationPercent: constantsConfig.MAX_SWAP_SPREAD,
             tokensPriceDeviationPercent: priceDeviationPercent,
+            xoxnoAggregator: xoxnoAggregator ?? undefined,
+            xoxnoQuoteResponse: xoxnoQuoteResponse ?? undefined,
         });
     }
 
@@ -291,22 +340,69 @@ export class AutoRouterService {
 
         let parallelRouteSwap: ParallelRouteSwap;
         let smartSwap: SmartSwapModel;
+        let xoxnoAggregator: XoxnoAggregatorModel;
+        let xoxnoQuoteResponse: XoxnoQuoteResponse;
 
         if (this.isFixedInput(swapType)) {
-            parallelRouteSwap = this.getSmartRouterSwap(
-                paths,
-                pairs,
-                args.amountIn,
+            // Run smart router and XOXNO aggregator in parallel
+            const [smartRouterResult, xoxnoQuote] = await Promise.all([
+                this.computeSmartSwapWithParallelRoute(
+                    paths,
+                    pairs,
+                    args.amountIn,
+                    swapRoute.bestResult,
+                    tokenInMetadata,
+                    tokenOutMetadata,
+                ),
+                this.getXoxnoAggregatorQuote(
+                    args.tokenInID,
+                    args.tokenOutID,
+                    args.amountIn,
+                    undefined,
+                    args.tolerance,
+                ),
+            ]);
+
+            parallelRouteSwap = smartRouterResult.parallelRouteSwap;
+            smartSwap = smartRouterResult.smartSwap;
+
+            // Process XOXNO quote if available
+            if (xoxnoQuote) {
+                const xoxnoResult = await this.processXoxnoQuote(
+                    xoxnoQuote,
+                    swapRoute.bestResult,
+                    smartSwap?.amountOut,
+                    pairs,
+                );
+                xoxnoAggregator = xoxnoResult.model;
+                xoxnoQuoteResponse = xoxnoResult.shouldUse
+                    ? xoxnoQuote
+                    : undefined;
+            }
+        } else {
+            // Fixed output - also query XOXNO for comparison
+            const xoxnoQuote = await this.getXoxnoAggregatorQuote(
+                args.tokenInID,
+                args.tokenOutID,
+                undefined,
+                args.amountOut,
+                args.tolerance,
             );
 
-            smartSwap = await this.computeSmartSwap(
-                args.amountIn,
-                swapRoute.bestResult,
-                parallelRouteSwap,
-                tokenInMetadata,
-                tokenOutMetadata,
-                pairs,
-            );
+            if (xoxnoQuote) {
+                xoxnoAggregator = XoxnoAggregatorModel.fromQuoteResponse(
+                    xoxnoQuote,
+                    pairs,
+                    this.getFeesDenom.bind(this),
+                    this.getPriceImpactPercents.bind(this),
+                );
+                // For fixed output, use XOXNO if it requires less input
+                const xoxnoAmountIn = new BigNumber(xoxnoQuote.amountIn);
+                const routerAmountIn = new BigNumber(swapRoute.bestResult);
+                if (xoxnoAmountIn.lt(routerAmountIn)) {
+                    xoxnoQuoteResponse = xoxnoQuote;
+                }
+            }
         }
 
         return new AutoRouteModel({
@@ -337,6 +433,8 @@ export class AutoRouterService {
             tokensPriceDeviationPercent: priceDeviationPercent,
             parallelRouteSwap: parallelRouteSwap ?? undefined,
             smartSwap: smartSwap ?? undefined,
+            xoxnoAggregator: xoxnoAggregator ?? undefined,
+            xoxnoQuoteResponse: xoxnoQuoteResponse ?? undefined,
         });
     }
 
@@ -519,6 +617,26 @@ export class AutoRouterService {
         sender: string,
         parent: AutoRouteModel,
     ): Promise<TransactionModel[]> {
+        // Priority 1: XOXNO Aggregator (if selected as best route)
+        if (parent.xoxnoQuoteResponse !== undefined) {
+            try {
+                const transaction = await this.getXoxnoAggregatorTransaction(
+                    sender,
+                    parent,
+                );
+                if (transaction) {
+                    return [transaction];
+                }
+            } catch (error) {
+                this.logger.error(
+                    'Error when getting XOXNO aggregator transaction, falling back to internal routes.',
+                    error,
+                );
+                // Fall through to internal routes
+            }
+        }
+
+        // Priority 2: Smart Swap (multi-path internal routing)
         if (parent.smartSwap !== undefined) {
             if (
                 parent.smartSwap.tokensPriceDeviationPercent >
@@ -891,5 +1009,147 @@ export class AutoRouterService {
             feePercentage,
             feeAmount: feeAmount.integerValue().toFixed(),
         });
+    }
+
+    /**
+     * Helper method to compute smart swap with parallel route in a single call.
+     * Used for parallel execution with XOXNO aggregator.
+     */
+    private async computeSmartSwapWithParallelRoute(
+        paths: string[][],
+        pairs: PairModel[],
+        amountIn: string,
+        autoRouterAmountOut: string,
+        tokenInMetadata: BaseEsdtToken,
+        tokenOutMetadata: BaseEsdtToken,
+    ): Promise<{
+        parallelRouteSwap: ParallelRouteSwap | undefined;
+        smartSwap: SmartSwapModel | undefined;
+    }> {
+        const parallelRouteSwap = this.getSmartRouterSwap(
+            paths,
+            pairs,
+            amountIn,
+        );
+
+        const smartSwap = await this.computeSmartSwap(
+            amountIn,
+            autoRouterAmountOut,
+            parallelRouteSwap,
+            tokenInMetadata,
+            tokenOutMetadata,
+            pairs,
+        );
+
+        return { parallelRouteSwap, smartSwap };
+    }
+
+    /**
+     * Get quote from XOXNO aggregator.
+     * Returns undefined if aggregator is disabled or request fails.
+     */
+    private async getXoxnoAggregatorQuote(
+        tokenInID: string,
+        tokenOutID: string,
+        amountIn?: string,
+        amountOut?: string,
+        tolerance?: number,
+    ): Promise<XoxnoQuoteResponse | undefined> {
+        try {
+            const isEnabled =
+                await this.remoteConfigGetterService.getXoxnoAggregatorFlagValue();
+
+            if (!isEnabled) {
+                return undefined;
+            }
+
+            return await this.xoxnoAggregatorService.getQuote({
+                from: tokenInID,
+                to: tokenOutID,
+                amountIn,
+                amountOut,
+                tolerance: tolerance ?? 0.01,
+            });
+        } catch (error) {
+            this.logger.error('XOXNO aggregator quote error.', error);
+            return undefined;
+        }
+    }
+
+    /**
+     * Process XOXNO quote and determine if it should be used over internal routes.
+     * For fixed input: XOXNO wins if amountOut > best internal route output.
+     */
+    private async processXoxnoQuote(
+        xoxnoQuote: XoxnoQuoteResponse,
+        autoRouterAmountOut: string,
+        smartSwapAmountOut?: string,
+        allPairs?: PairModel[],
+    ): Promise<{
+        model: XoxnoAggregatorModel;
+        shouldUse: boolean;
+    }> {
+        const model = XoxnoAggregatorModel.fromQuoteResponse(
+            xoxnoQuote,
+            allPairs,
+            this.getFeesDenom.bind(this),
+            this.getPriceImpactPercents.bind(this),
+        );
+        const xoxnoOutput = new BigNumber(xoxnoQuote.amountOut);
+
+        // Determine best internal output (smart swap if available, otherwise auto router)
+        const bestInternalOutput = smartSwapAmountOut
+            ? new BigNumber(smartSwapAmountOut)
+            : new BigNumber(autoRouterAmountOut);
+
+        // Get minimum delta percentage required to use XOXNO
+        const minDeltaPercentage =
+            await this.remoteConfigGetterService.getMinXoxnoAggregatorDeltaPercentage();
+
+        // Calculate improvement percentage
+        const diff = xoxnoOutput.minus(bestInternalOutput);
+        const improvementPercentage = diff
+            .dividedBy(bestInternalOutput)
+            .multipliedBy(100);
+
+        const shouldUse = improvementPercentage.gte(minDeltaPercentage);
+
+        return { model, shouldUse };
+    }
+
+    /**
+     * Get transaction from XOXNO aggregator for the selected route.
+     * Fetches a fresh quote with sender to get the transaction data.
+     */
+    private async getXoxnoAggregatorTransaction(
+        sender: string,
+        parent: AutoRouteModel,
+    ): Promise<TransactionModel | undefined> {
+        const isFixedInput = parent.swapType === SWAP_TYPE.fixedInput;
+
+        // Get fresh quote with sender to receive transaction data
+        const quoteWithTx =
+            await this.xoxnoAggregatorService.getQuoteWithTransaction({
+                from: parent.tokenInID,
+                to: parent.tokenOutID,
+                amountIn: isFixedInput ? parent.amountIn : undefined,
+                amountOut: isFixedInput ? undefined : parent.amountOut,
+                tolerance: parent.tolerance,
+                sender,
+            });
+
+        if (!quoteWithTx?.transaction) {
+            this.logger.warn(
+                'XOXNO aggregator did not return transaction data',
+                {
+                    sender,
+                    tokenIn: parent.tokenInID,
+                    tokenOut: parent.tokenOutID,
+                },
+            );
+            return undefined;
+        }
+
+        return xoxnoTransactionToModel(quoteWithTx.transaction);
     }
 }

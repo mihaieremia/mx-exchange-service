@@ -236,7 +236,9 @@ export class ApiConfigService {
     }
 
     getNotificationsApiUrl(): string {
-        const apiUrl = this.configService.get<string>('PUSH_NOTIFICATIONS_API_URL');
+        const apiUrl = this.configService.get<string>(
+            'PUSH_NOTIFICATIONS_API_URL',
+        );
         if (!apiUrl) {
             throw new Error('No push notifications API url present');
         }
@@ -244,7 +246,9 @@ export class ApiConfigService {
     }
 
     getNotificationsApiKey(): string {
-        const apiKey = this.configService.get<string>('PUSH_NOTIFICATIONS_API_KEY');
+        const apiKey = this.configService.get<string>(
+            'PUSH_NOTIFICATIONS_API_KEY',
+        );
         if (!apiKey) {
             throw new Error('No push notifications API key present');
         }
@@ -376,6 +380,11 @@ export class ApiConfigService {
         return password;
     }
 
+    getTimescaleDbSsl(): boolean {
+        const ssl = this.configService.get<string>('TIMESCALEDB_SSL');
+        return ssl !== 'false';
+    }
+
     getElasticSearchUrl(): string {
         const elasticSearchUrl =
             this.configService.get<string>('ELASTICSEARCH_URL');
@@ -465,5 +474,10 @@ export class ApiConfigService {
             throw new Error('No TASK_RUNNER_WALLET_PASSWORD present');
         }
         return walletPassword;
+    }
+
+    getXoxnoAggregatorUrl(): string {
+        const url = this.configService.get<string>('XOXNO_AGGREGATOR_URL');
+        return url || 'https://swap.xoxno.com';
     }
 }
